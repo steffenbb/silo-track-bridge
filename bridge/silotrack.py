@@ -1,4 +1,4 @@
-"""The TrackHyggeren endpoints the bridge calls, guarded by the shared secret."""
+"""The SiloTrack endpoints the bridge calls, guarded by the shared secret."""
 
 import logging
 from dataclasses import dataclass, field
@@ -19,7 +19,7 @@ def _require_int_id(user_id):
 
 @dataclass(frozen=True)
 class SiloUser:
-    """A TrackHyggeren user with a Silo connection."""
+    """A SiloTrack user with a Silo connection."""
 
     user_id: int
     username: str
@@ -33,11 +33,11 @@ class SiloUser:
         return (self.silo_url, self.api_key, self.profile_id)
 
 
-class TrackHyggeren:
-    """Client for TrackHyggeren's /bridge/silo endpoints."""
+class SiloTrack:
+    """Client for SiloTrack's /bridge/silo endpoints."""
 
     def __init__(self, session, base_url, secret):
-        """Remember where TrackHyggeren is and how to authenticate."""
+        """Remember where SiloTrack is and how to authenticate."""
         self.session = session
         self.base_url = base_url
         self.headers = {"Authorization": f"Bearer {secret}"}
@@ -56,10 +56,14 @@ class TrackHyggeren:
             try:
                 body = await response.json()
             except ValueError as exc:
-                msg = f"Malformed JSON from TrackHyggeren /users: {exc}"
+                msg = f"Malformed JSON from SiloTrack /users: {exc}"
                 raise aiohttp.ClientError(msg) from exc
-        if not isinstance(body, dict) or not isinstance(body.get("silo_url"), str) or not isinstance(body.get("users"), list):
-            msg = "Unexpected payload shape from TrackHyggeren /users"
+        if (
+            not isinstance(body, dict)
+            or not isinstance(body.get("silo_url"), str)
+            or not isinstance(body.get("users"), list)
+        ):
+            msg = "Unexpected payload shape from SiloTrack /users"
             raise aiohttp.ClientError(msg)
         silo_url = body["silo_url"].rstrip("/")
         users = []
@@ -78,11 +82,11 @@ class TrackHyggeren:
                     )
                 )
             except (KeyError, TypeError, aiohttp.ClientError) as exc:
-                logger.warning("Skipping malformed user entry from TrackHyggeren: %s", exc)
+                logger.warning("Skipping malformed user entry from SiloTrack: %s", exc)
         return users
 
     async def relay(self, user_id, events):
-        """Hand realtime events to TrackHyggeren, which records them."""
+        """Hand realtime events to SiloTrack, which records them."""
         uid = _require_int_id(user_id)
         async with self.session.post(
             self._url(f"/users/{uid}/events"),
@@ -93,7 +97,7 @@ class TrackHyggeren:
             response.raise_for_status()
 
     async def request_sync(self, user_id):
-        """Ask TrackHyggeren to catch the user up from Silo's history."""
+        """Ask SiloTrack to catch the user up from Silo's history."""
         uid = _require_int_id(user_id)
         async with self.session.post(
             self._url(f"/users/{uid}/sync"),

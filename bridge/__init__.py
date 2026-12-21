@@ -1,1 +1,1 @@
-"""Relays Silo realtime watch events to TrackHyggeren."""
+"""Relays Silo realtime watch events to SiloTrack."""

@@ -11,9 +11,9 @@ def _seconds(name, default):
 
 @dataclass(frozen=True)
 class Config:
-    """How the bridge reaches TrackHyggeren and how often it does things."""
+    """How the bridge reaches SiloTrack and how often it does things."""
 
-    trackhyggeren_url: str
+    silotrack_url: str
     bridge_secret: str = field(repr=False)
     port: int = 8080
     users_refresh_seconds: float = 60
@@ -24,17 +24,17 @@ class Config:
     @classmethod
     def from_env(cls):
         """Build the config, failing fast when a required value is missing."""
-        url = os.environ.get("TRACKHYGGEREN_URL", "").rstrip("/")
+        url = os.environ.get("SILOTRACK_URL", "").rstrip("/")
         secret = os.environ.get("SILO_BRIDGE_SECRET", "")
         if not url or not secret:
-            msg = "TRACKHYGGEREN_URL and SILO_BRIDGE_SECRET must be set"
+            msg = "SILOTRACK_URL and SILO_BRIDGE_SECRET must be set"
             raise SystemExit(msg)
         parsed = urlsplit(url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            msg = "TRACKHYGGEREN_URL must be an http(s) URL with a hostname"
+            msg = "SILOTRACK_URL must be an http(s) URL with a hostname"
             raise SystemExit(msg)
         return cls(
-            trackhyggeren_url=url,
+            silotrack_url=url,
             bridge_secret=secret,
             port=int(os.environ.get("PORT", "8080")),
             users_refresh_seconds=_seconds("USERS_REFRESH_SECONDS", 60),

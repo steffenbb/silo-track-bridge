@@ -10,7 +10,7 @@ from bridge import silo
 
 logger = logging.getLogger(__name__)
 
-# Shown on the user's TrackHyggeren Integrations page (the UI is Danish).
+# Shown on the user's SiloTrack Integrations page (the UI is Danish).
 KEY_REJECTED_MESSAGE = (
     "Silo afviste API-nøglen. "
     "Afbryd forbindelsen, og forbind Silo igen med en ny nøgle."
@@ -18,13 +18,13 @@ KEY_REJECTED_MESSAGE = (
 
 
 class UserWorker:
-    """Keeps one user's Silo watches flowing into TrackHyggeren."""
+    """Keeps one user's Silo watches flowing into SiloTrack."""
 
-    def __init__(self, user, session, trackhyggeren, config):
+    def __init__(self, user, session, silotrack, config):
         """Prepare the worker; run() does the work."""
         self.user = user
         self.session = session
-        self.trackhyggeren = trackhyggeren
+        self.silotrack = silotrack
         self.config = config
         self.mode = "starting"
         self.last_event_at = None
@@ -103,7 +103,7 @@ class UserWorker:
         # loop around and mint a new ticket straight away.
 
     async def _poll(self, duration):
-        """Ask TrackHyggeren to catch up regularly for a while."""
+        """Ask SiloTrack to catch up regularly for a while."""
         self.mode = "polling"
         await self._report("")
         deadline = time.monotonic() + duration
@@ -113,7 +113,7 @@ class UserWorker:
 
     async def _request_sync(self):
         try:
-            await self.trackhyggeren.request_sync(self.user.user_id)
+            await self.silotrack.request_sync(self.user.user_id)
         except (aiohttp.ClientError, TimeoutError) as exc:
             logger.warning("Sync request for %s failed: %s", self.user.username, exc)
 
@@ -121,7 +121,7 @@ class UserWorker:
         self.last_event_at = time.time()
         for attempt in range(3):
             try:
-                await self.trackhyggeren.relay(self.user.user_id, events)
+                await self.silotrack.relay(self.user.user_id, events)
             except (aiohttp.ClientError, TimeoutError) as exc:
                 logger.warning("Relay for %s failed: %s", self.user.username, exc)
                 if (
@@ -134,10 +134,10 @@ class UserWorker:
                     await asyncio.sleep(2**attempt)
             else:
                 return
-        # TrackHyggeren's periodic sync picks the watch up later.
+        # SiloTrack's periodic sync picks the watch up later.
         logger.error("Dropped %d event(s) for %s", len(events), self.user.username)
 
     async def _report(self, error):
         if error != self._reported_error:
-            if await self.trackhyggeren.report(self.user.user_id, error=error):
+            if await self.silotrack.report(self.user.user_id, error=error):
                 self._reported_error = error
