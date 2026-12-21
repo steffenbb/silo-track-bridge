@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 TIMEOUT = aiohttp.ClientTimeout(total=20)
 WS_HANDSHAKE_TIMEOUT = 20
 MAX_ERROR_BODY_BYTES = 1024
+MAX_WS_MSG_SIZE = 262_144
 _TICKET_RE = re.compile(r"^[A-Za-z0-9._~+-]+$")
 
 # Close codes from Silo's realtime API (docs/realtime-api.md)
@@ -32,7 +33,12 @@ class KeyRejectedError(Exception):
 
 def _validate_http_url(raw_url):
     parsed = urlsplit((raw_url or "").strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.query or parsed.fragment:
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.query
+        or parsed.fragment
+    ):
         msg = f"Invalid Silo URL: {raw_url!r}"
         raise aiohttp.ClientError(msg)
     return parsed
@@ -42,7 +48,15 @@ def _ws_endpoint(raw_url):
     parsed = _validate_http_url(raw_url)
     ws_scheme = "wss" if parsed.scheme == "https" else "ws"
     base_path = parsed.path.rstrip("/")
-    return urlunsplit((ws_scheme, parsed.netloc, f"{base_path}/api/v2/events/ws", "channels=user_state", ""))
+    return urlunsplit(
+        (
+            ws_scheme,
+            parsed.netloc,
+            f"{base_path}/api/v2/events/ws",
+            "channels=user_state",
+            "",
+        )
+    )
 
 
 async def mint_ticket(session, user):
@@ -55,6 +69,7 @@ async def mint_ticket(session, user):
             "X-Profile-Id": user.profile_id,
         },
         timeout=TIMEOUT,
+        allow_redirects=False,
     ) as response:
         if response.status == 401:  # noqa: PLR2004
             raise KeyRejectedError
@@ -62,6 +77,9 @@ async def mint_ticket(session, user):
             raw = await response.content.read(MAX_ERROR_BODY_BYTES)
             body = raw.decode("utf-8", errors="replace")[:300]
             raise RealtimeRefusedError(body)
+        if 300 <= response.status < 400:  # noqa: PLR2004
+            msg = f"Unexpected redirect from Silo ws-ticket (HTTP {response.status})"
+            raise aiohttp.ClientError(msg)
         response.raise_for_status()
         try:
             payload = await response.json()
@@ -75,9 +93,10 @@ async def mint_ticket(session, user):
         return ticket
 
 
-async def listen(session, user, ticket, on_events):
+async def listen(session, user, ticket, on_events, on_connected=None):
     """Hold the events socket open, passing user_state events to on_events.
 
+    Calls on_connected (if provided) after the handshake and subscribe succeed.
     Returns the close code when the connection ends.
     """
     if not isinstance(ticket, str) or not _TICKET_RE.match(ticket):
@@ -90,9 +109,12 @@ async def listen(session, user, ticket, on_events):
             protocols=("silo.events.v2", f"silo.ticket.{ticket}"),
             heartbeat=30,
             timeout=aiohttp.ClientWSTimeout(ws_close=10),
+            max_msg_size=MAX_WS_MSG_SIZE,
         )
     async with ws:
         await ws.send_json({"type": "subscribe", "channels": ["user_state"]})
+        if on_connected is not None:
+            await on_connected()
         async for message in ws:
             if message.type == aiohttp.WSMsgType.ERROR:
                 raise ws.exception() or aiohttp.ClientError("WebSocket error")
@@ -110,7 +132,9 @@ async def listen(session, user, ticket, on_events):
             if kind == "event" and frame.get("channel") == "user_state":
                 await on_events([frame])
             elif kind == "subscribed" and frame.get("rejected"):
-                logger.warning("Silo rejected channels: %s", repr(frame["rejected"])[:300])
+                logger.warning(
+                    "Silo rejected channels: %s", repr(frame["rejected"])[:300]
+                )
             elif kind == "error":
                 logger.warning("Silo socket error frame: %s", repr(frame)[:500])
         return ws.close_code

@@ -1,4 +1,4 @@
-FROM python:3.12.8-slim
+FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -13,6 +13,6 @@ RUN pip install -r requirements.txt && \
 COPY bridge ./bridge
 USER bridge
 
-# Health and status: GET / answers with each user's sync mode
+# Health and status: GET / returns aggregate health (or per-user details with Bearer token)
 EXPOSE 8080
 CMD ["python", "-m", "bridge.main"]

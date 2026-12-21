@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import hmac
 import logging
 import os
 import signal
@@ -14,6 +15,14 @@ from bridge.silotrack import SiloTrack
 from bridge.worker import UserWorker
 
 logger = logging.getLogger(__name__)
+
+
+def _is_authorized(request, secret):
+    auth = request.headers.get("Authorization", "")
+    expected = f"Bearer {secret}"
+    return bool(secret) and hmac.compare_digest(
+        auth.encode("utf-8"), expected.encode("utf-8")
+    )
 
 
 class Supervisor:
@@ -97,18 +106,37 @@ class Supervisor:
             await self.refresh()
             await asyncio.sleep(self.config.users_refresh_seconds)
 
-    def status(self):
+    def status(self, *, detailed=False):
         """Summarise the workers for the health endpoint, without secrets."""
-        return {
+        modes = [worker.mode for worker, _ in self.workers.values()]
+        payload = {
+            "ok": self.last_refresh_ok,
             "silotrack_reachable": self.last_refresh_ok,
-            "users": {
+            "users_total": len(modes),
+            "users_connected": sum(1 for mode in modes if mode == "realtime"),
+            "users_polling": sum(1 for mode in modes if mode == "polling"),
+        }
+        if detailed:
+            payload["users"] = {
                 worker.user.username: {
                     "mode": worker.mode,
                     "last_event_at": worker.last_event_at,
                 }
                 for worker, _ in self.workers.values()
-            },
-        }
+            }
+        return payload
+
+
+def build_health_app(supervisor):
+    """Build the aiohttp app serving GET / health and optional detailed status."""
+
+    async def health(request):
+        detailed = _is_authorized(request, supervisor.config.bridge_secret)
+        return web.json_response(supervisor.status(detailed=detailed))
+
+    app = web.Application()
+    app.router.add_get("/", health)
+    return app
 
 
 async def main():
@@ -131,11 +159,7 @@ async def main():
             SiloTrack(session, config.silotrack_url, config.bridge_secret),
         )
 
-        async def health(_request):
-            return web.json_response(supervisor.status())
-
-        app = web.Application()
-        app.router.add_get("/", health)
+        app = build_health_app(supervisor)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", config.port).start()  # noqa: S104

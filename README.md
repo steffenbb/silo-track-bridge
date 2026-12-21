@@ -43,9 +43,11 @@ Copy [`.env.example`](.env.example) to `.env` and replace the placeholder values
 | `MAX_BACKOFF_SECONDS` | no | `300` | Maximum reconnect backoff in seconds |
 | `LOG_LEVEL` | no | `INFO` | Python log level |
 
-`GET /` on `PORT` returns each user's mode (`realtime`, `polling`,
-`reconnecting`, `key rejected`) and whether SiloTrack is reachable. It
-never returns keys.
+`GET /` on `PORT` returns aggregate health (`ok`, `silotrack_reachable`,
+`users_total`, `users_connected`, `users_polling`) without exposing usernames
+or per-user activity. Pass `Authorization: Bearer <SILO_BRIDGE_SECRET>` to
+include per-user `users` details (each user's mode: `realtime`, `polling`,
+`reconnecting`, `key rejected`, and `last_event_at`). It never returns keys.
 
 ## Development
 

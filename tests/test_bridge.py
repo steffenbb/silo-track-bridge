@@ -77,7 +77,11 @@ async def test_supervisor_follows_the_user_list(world, session, silotrack, confi
 
     await supervisor.refresh()
     first_worker, _ = supervisor.workers[1]
-    assert supervisor.status()["users"]["alex"]["mode"] in {"starting", "polling"}
+    assert "users" not in supervisor.status()
+    assert supervisor.status(detailed=True)["users"]["alex"]["mode"] in {
+        "starting",
+        "polling",
+    }
 
     world.users[0] = world.users[0] | {"silo_api_key": "sa_two"}
     await supervisor.refresh()
@@ -165,9 +169,7 @@ async def test_invalid_user_id_and_silo_url_rejected(session, silotrack, user):
         await silo.listen(session, user, "bad ticket\r\n", lambda _e: None)
 
 
-async def test_report_retries_after_transient_failure(
-    session, silotrack, config, user
-):
+async def test_report_retries_after_transient_failure(session, silotrack, config, user):
     """A failed status report must not suppress future attempts to report the same error."""
     worker = UserWorker(user, session, silotrack, config)
     calls = []
@@ -206,3 +208,320 @@ async def test_relay_does_not_retry_client_400(session, silotrack, config, user)
     await worker._relay([{"type": "event"}])
     assert attempts == 1
 
+
+async def test_health_endpoint_gates_per_user_details(
+    world, session, silotrack, config
+):
+    """GET / omits usernames without Bearer auth and includes them with Bearer auth."""
+    import json
+
+    from aiohttp.test_utils import TestServer
+
+    from bridge.main import build_health_app
+
+    world.ticket_status = 403
+    supervisor = Supervisor(config, session, silotrack)
+    await supervisor.refresh()
+    health_server = TestServer(build_health_app(supervisor))
+    await health_server.start_server()
+    try:
+        url = str(health_server.make_url("/"))
+
+        async with session.get(url) as resp:
+            assert resp.status == 200
+            body = await resp.json()
+        assert body["ok"] is True
+        assert body["silotrack_reachable"] is True
+        assert body["users_total"] == 1
+        assert "users_connected" in body
+        assert "users_polling" in body
+        assert "users" not in body
+        assert "alex" not in json.dumps(body)
+
+        async with session.get(
+            url, headers={"Authorization": "Bearer wrong-secret"}
+        ) as resp:
+            assert resp.status == 200
+            wrong_body = await resp.json()
+        assert "users" not in wrong_body
+
+        async with session.get(url, headers={"Authorization": "Bearer nøgle"}) as resp:
+            assert resp.status == 200
+            non_ascii_body = await resp.json()
+        assert "users" not in non_ascii_body
+
+        async with session.get(
+            url, headers={"Authorization": f"Bearer {config.bridge_secret}"}
+        ) as resp:
+            assert resp.status == 200
+            authed_body = await resp.json()
+        assert authed_body["ok"] is True
+        assert "alex" in authed_body["users"]
+        assert authed_body["users"]["alex"]["mode"] in {"starting", "polling"}
+    finally:
+        await supervisor.stop_all()
+        await health_server.close()
+
+
+async def test_rapid_and_unexpected_ws_disconnects_backoff(
+    monkeypatch, session, silotrack, config, user
+):
+    """Rapid 4003 and unexpected close codes trigger exponential jittered backoff."""
+    from dataclasses import replace
+
+    from bridge import silo
+    from bridge import worker as worker_mod
+
+    fast_config = replace(config, max_backoff_seconds=1.0)
+    monkeypatch.setattr(worker_mod, "RECONNECT_BASE_SECONDS", 0.05)
+    monkeypatch.setattr(worker_mod, "STABLE_SESSION_SECONDS", 60.0)
+
+    close_codes = iter([1006, 4003, None, 1000])
+    sleeps = []
+
+    async def fake_mint_ticket(_session, _user):
+        return "t1"
+
+    async def fake_listen(_session, _user, _ticket, _on_events, on_connected=None):
+        if on_connected is not None:
+            await on_connected()
+        try:
+            return next(close_codes)
+        except StopIteration:
+            raise asyncio.CancelledError from None
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(silo, "mint_ticket", fake_mint_ticket)
+    monkeypatch.setattr(silo, "listen", fake_listen)
+    monkeypatch.setattr(worker_mod.asyncio, "sleep", fake_sleep)
+
+    worker = UserWorker(user, session, silotrack, fast_config)
+    with contextlib.suppress(asyncio.CancelledError):
+        await worker.run()
+
+    assert len(sleeps) == 4
+    expected_bases = [0.05, 0.10, 0.20, 0.40]
+    for actual, base in zip(sleeps, expected_bases, strict=True):
+        assert base * 0.85 <= actual <= base * 1.15
+
+
+async def test_stable_planned_close_resets_backoff_without_sleep(
+    monkeypatch, session, silotrack, config, user
+):
+    """A planned 4003 close after >= STABLE_SESSION_SECONDS reconnects immediately."""
+    from dataclasses import replace
+
+    from bridge import silo
+    from bridge import worker as worker_mod
+
+    fast_config = replace(config, max_backoff_seconds=1.0)
+    monkeypatch.setattr(worker_mod, "RECONNECT_BASE_SECONDS", 0.05)
+    monkeypatch.setattr(worker_mod, "STABLE_SESSION_SECONDS", 0.0)
+
+    calls = 0
+    sleeps = []
+
+    async def fake_mint_ticket(_session, _user):
+        return "t1"
+
+    async def fake_listen(_session, _user, _ticket, _on_events, on_connected=None):
+        nonlocal calls
+        calls += 1
+        if on_connected is not None:
+            await on_connected()
+        if calls == 1:
+            return 4003
+        raise asyncio.CancelledError
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(silo, "mint_ticket", fake_mint_ticket)
+    monkeypatch.setattr(silo, "listen", fake_listen)
+    monkeypatch.setattr(worker_mod.asyncio, "sleep", fake_sleep)
+
+    worker = UserWorker(user, session, silotrack, fast_config)
+    with contextlib.suppress(asyncio.CancelledError):
+        await worker.run()
+
+    assert calls == 2
+    assert sleeps == []
+
+
+async def test_relay_queue_does_not_block_ws_reading(
+    world, session, silotrack, config, user
+):
+    """Slow SiloTrack relays run in the background queue without blocking WS reads."""
+    event_one = world.events_to_send[0]
+    event_two = {
+        **event_one,
+        "data": {**event_one["data"], "content_id": "movie-tmdb-604"},
+    }
+    world.events_to_send = [event_one, event_two]
+
+    first_started = asyncio.Event()
+    release_relay = asyncio.Event()
+    both_queued_while_blocked = False
+    delivered = []
+
+    worker = UserWorker(user, session, silotrack, config)
+
+    async def slow_relay(_user_id, events):
+        nonlocal both_queued_while_blocked
+        if not first_started.is_set():
+            first_started.set()
+            await release_relay.wait()
+        delivered.extend(events)
+
+    silotrack.relay = slow_relay
+    task = asyncio.create_task(worker.run())
+    try:
+        await asyncio.wait_for(first_started.wait(), timeout=2.0)
+        # While the first HTTP relay is blocked, the WS read loop must still read
+        # and enqueue the second event into the worker's bounded queue.
+        for _ in range(40):
+            if worker._relay_queue.qsize() >= 1:
+                both_queued_while_blocked = True
+                break
+            await asyncio.sleep(0.01)
+        assert both_queued_while_blocked
+        release_relay.set()
+        for _ in range(40):
+            if len(delivered) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert [e["data"]["content_id"] for e in delivered[:2]] == [
+            "movie-tmdb-603",
+            "movie-tmdb-604",
+        ]
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    assert worker._relay_task is None
+    assert worker._sync_task is None
+
+
+async def test_realtime_connects_before_requesting_sync(
+    monkeypatch, session, silotrack, config, user
+):
+    """request_sync runs only after ws_connect succeeds, and not if ws_connect fails."""
+    import aiohttp
+
+    from bridge import silo
+
+    order = []
+
+    async def fake_mint_ticket(_session, _user):
+        order.append("mint_ticket")
+        return "t1"
+
+    async def fake_request_sync(_user_id):
+        order.append("request_sync")
+
+    async def fake_report(_user_id, *, error):
+        return True
+
+    async def failing_listen(_session, _user, _ticket, _on_events, on_connected=None):
+        order.append("ws_connect_fail")
+        raise aiohttp.ClientError("handshake failed")
+
+    monkeypatch.setattr(silo, "mint_ticket", fake_mint_ticket)
+    monkeypatch.setattr(silo, "listen", failing_listen)
+    silotrack.request_sync = fake_request_sync
+    silotrack.report = fake_report
+
+    worker = UserWorker(user, session, silotrack, config)
+    with pytest.raises(aiohttp.ClientError):
+        await worker._realtime()
+    assert order == ["mint_ticket", "ws_connect_fail"]
+    assert "request_sync" not in order
+
+    order.clear()
+
+    async def ok_listen(_session, _user, _ticket, _on_events, on_connected=None):
+        order.append("ws_connect_ok")
+        if on_connected is not None:
+            await on_connected()
+        await asyncio.sleep(0.01)
+        return 4003
+
+    monkeypatch.setattr(silo, "listen", ok_listen)
+    await worker._realtime()
+    await worker.stop()
+    assert order == ["mint_ticket", "ws_connect_ok", "request_sync"]
+
+
+async def test_allow_redirects_false_and_ws_max_msg_size(
+    world, session, silotrack, config, user
+):
+    """API calls pass allow_redirects=False (rejecting 3xx) and WS uses 256 KiB cap."""
+    import aiohttp
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from bridge import silo
+    from bridge.silotrack import SiloTrack
+
+    recorded = []
+    real_get = session.get
+    real_post = session.post
+    real_ws_connect = session.ws_connect
+
+    def spy_get(url, **kwargs):
+        recorded.append(("GET", str(url), kwargs.get("allow_redirects")))
+        return real_get(url, **kwargs)
+
+    def spy_post(url, **kwargs):
+        recorded.append(("POST", str(url), kwargs.get("allow_redirects")))
+        return real_post(url, **kwargs)
+
+    async def spy_ws_connect(url, **kwargs):
+        recorded.append(("WS", str(url), kwargs.get("max_msg_size")))
+        return await real_ws_connect(url, **kwargs)
+
+    session.get = spy_get
+    session.post = spy_post
+    session.ws_connect = spy_ws_connect
+
+    await silotrack.connected_users()
+    await silotrack.relay(1, [])
+    await silotrack.request_sync(1)
+    await silotrack.report(1, error="")
+    ticket = await silo.mint_ticket(session, user)
+    await silo.listen(session, user, ticket, lambda _events: asyncio.sleep(0))
+
+    http_calls = [item for item in recorded if item[0] in {"GET", "POST"}]
+    ws_calls = [item for item in recorded if item[0] == "WS"]
+    assert len(http_calls) == 5
+    assert all(allow_redirects is False for _, _, allow_redirects in http_calls)
+    assert len(ws_calls) == 1
+    assert ws_calls[0][2] == 262_144
+
+    # Verify a 302 redirect is rejected rather than followed or silently accepted.
+    async def redirect_handler(_request):
+        raise web.HTTPFound("http://evil.invalid/steal")
+
+    redirect_app = web.Application()
+    redirect_app.router.add_get("/bridge/silo/users", redirect_handler)
+    redirect_app.router.add_post("/api/v2/events/ws-ticket", redirect_handler)
+    redirect_server = TestServer(redirect_app)
+    await redirect_server.start_server()
+    try:
+        base = str(redirect_server.make_url("")).rstrip("/")
+        redirect_client = SiloTrack(session, base, config.bridge_secret)
+        with pytest.raises(aiohttp.ClientError):
+            await redirect_client.connected_users()
+        redirect_user = type(user)(
+            user_id=1,
+            username="alex",
+            silo_url=base,
+            api_key="sa_one",
+            profile_id="p1",
+        )
+        with pytest.raises(aiohttp.ClientError):
+            await silo.mint_ticket(session, redirect_user)
+    finally:
+        await redirect_server.close()

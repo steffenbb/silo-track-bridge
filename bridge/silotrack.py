@@ -45,14 +45,21 @@ class SiloTrack:
     def _url(self, path):
         return f"{self.base_url}/bridge/silo{path}"
 
+    def _check_status(self, response, label):
+        if 300 <= response.status < 400:  # noqa: PLR2004
+            msg = f"Unexpected redirect from SiloTrack {label} (HTTP {response.status})"
+            raise aiohttp.ClientError(msg)
+        response.raise_for_status()
+
     async def connected_users(self):
         """Return the users with a Silo connection."""
         async with self.session.get(
             self._url("/users"),
             headers=self.headers,
             timeout=TIMEOUT,
+            allow_redirects=False,
         ) as response:
-            response.raise_for_status()
+            self._check_status(response, "/users")
             try:
                 body = await response.json()
             except ValueError as exc:
@@ -93,8 +100,9 @@ class SiloTrack:
             headers=self.headers,
             json={"events": events},
             timeout=TIMEOUT,
+            allow_redirects=False,
         ) as response:
-            response.raise_for_status()
+            self._check_status(response, "/events")
 
     async def request_sync(self, user_id):
         """Ask SiloTrack to catch the user up from Silo's history."""
@@ -103,11 +111,12 @@ class SiloTrack:
             self._url(f"/users/{uid}/sync"),
             headers=self.headers,
             timeout=TIMEOUT,
+            allow_redirects=False,
         ) as response:
-            response.raise_for_status()
+            self._check_status(response, "/sync")
 
     async def report(self, user_id, *, error):
-        """Show a connection problem (or none, with "") on the user's page. Returns True on success."""
+        """Report a connection problem (or "" to clear it). Returns True on success."""
         try:
             uid = _require_int_id(user_id)
             async with self.session.post(
@@ -115,8 +124,9 @@ class SiloTrack:
                 headers=self.headers,
                 json={"error": error},
                 timeout=TIMEOUT,
+                allow_redirects=False,
             ) as response:
-                response.raise_for_status()
+                self._check_status(response, "/status")
         except (aiohttp.ClientError, TimeoutError) as exc:
             logger.warning("Could not report status for user %s: %s", user_id, exc)
             return False
