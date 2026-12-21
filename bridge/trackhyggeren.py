@@ -1,13 +1,20 @@
 """The TrackHyggeren endpoints the bridge calls, guarded by the shared secret."""
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import aiohttp
 
 logger = logging.getLogger(__name__)
 
 TIMEOUT = aiohttp.ClientTimeout(total=20)
+
+
+def _require_int_id(user_id):
+    if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 0:
+        msg = f"Invalid user_id: {user_id!r}"
+        raise aiohttp.ClientError(msg)
+    return user_id
 
 
 @dataclass(frozen=True)
@@ -17,7 +24,7 @@ class SiloUser:
     user_id: int
     username: str
     silo_url: str
-    api_key: str
+    api_key: str = field(repr=False)
     profile_id: str
 
     @property
@@ -46,22 +53,39 @@ class TrackHyggeren:
             timeout=TIMEOUT,
         ) as response:
             response.raise_for_status()
-            body = await response.json()
-        return [
-            SiloUser(
-                user_id=user["user_id"],
-                username=user["username"],
-                silo_url=body["silo_url"].rstrip("/"),
-                api_key=user["silo_api_key"],
-                profile_id=user["silo_profile_id"],
-            )
-            for user in body["users"]
-        ]
+            try:
+                body = await response.json()
+            except ValueError as exc:
+                msg = f"Malformed JSON from TrackHyggeren /users: {exc}"
+                raise aiohttp.ClientError(msg) from exc
+        if not isinstance(body, dict) or not isinstance(body.get("silo_url"), str) or not isinstance(body.get("users"), list):
+            msg = "Unexpected payload shape from TrackHyggeren /users"
+            raise aiohttp.ClientError(msg)
+        silo_url = body["silo_url"].rstrip("/")
+        users = []
+        for user in body["users"]:
+            if not isinstance(user, dict):
+                continue
+            try:
+                uid = _require_int_id(user["user_id"])
+                users.append(
+                    SiloUser(
+                        user_id=uid,
+                        username=str(user["username"]),
+                        silo_url=silo_url,
+                        api_key=str(user["silo_api_key"]),
+                        profile_id=str(user["silo_profile_id"]),
+                    )
+                )
+            except (KeyError, TypeError, aiohttp.ClientError) as exc:
+                logger.warning("Skipping malformed user entry from TrackHyggeren: %s", exc)
+        return users
 
     async def relay(self, user_id, events):
         """Hand realtime events to TrackHyggeren, which records them."""
+        uid = _require_int_id(user_id)
         async with self.session.post(
-            self._url(f"/users/{user_id}/events"),
+            self._url(f"/users/{uid}/events"),
             headers=self.headers,
             json={"events": events},
             timeout=TIMEOUT,
@@ -70,18 +94,20 @@ class TrackHyggeren:
 
     async def request_sync(self, user_id):
         """Ask TrackHyggeren to catch the user up from Silo's history."""
+        uid = _require_int_id(user_id)
         async with self.session.post(
-            self._url(f"/users/{user_id}/sync"),
+            self._url(f"/users/{uid}/sync"),
             headers=self.headers,
             timeout=TIMEOUT,
         ) as response:
             response.raise_for_status()
 
     async def report(self, user_id, *, error):
-        """Show a connection problem (or none, with "") on the user's page."""
+        """Show a connection problem (or none, with "") on the user's page. Returns True on success."""
         try:
+            uid = _require_int_id(user_id)
             async with self.session.post(
-                self._url(f"/users/{user_id}/status"),
+                self._url(f"/users/{uid}/status"),
                 headers=self.headers,
                 json={"error": error},
                 timeout=TIMEOUT,
@@ -89,3 +115,5 @@ class TrackHyggeren:
                 response.raise_for_status()
         except (aiohttp.ClientError, TimeoutError) as exc:
             logger.warning("Could not report status for user %s: %s", user_id, exc)
+            return False
+        return True

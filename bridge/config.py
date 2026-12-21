@@ -1,7 +1,8 @@
 """Settings, read from environment variables."""
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 
 def _seconds(name, default):
@@ -13,7 +14,7 @@ class Config:
     """How the bridge reaches TrackHyggeren and how often it does things."""
 
     trackhyggeren_url: str
-    bridge_secret: str
+    bridge_secret: str = field(repr=False)
     port: int = 8080
     users_refresh_seconds: float = 60
     fallback_sync_seconds: float = 60
@@ -27,6 +28,10 @@ class Config:
         secret = os.environ.get("SILO_BRIDGE_SECRET", "")
         if not url or not secret:
             msg = "TRACKHYGGEREN_URL and SILO_BRIDGE_SECRET must be set"
+            raise SystemExit(msg)
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            msg = "TRACKHYGGEREN_URL must be an http(s) URL with a hostname"
             raise SystemExit(msg)
         return cls(
             trackhyggeren_url=url,

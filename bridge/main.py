@@ -1,8 +1,10 @@
 """Entry point: keep one worker per connected user, and answer health checks."""
 
 import asyncio
+import contextlib
 import logging
 import os
+import signal
 
 import aiohttp
 from aiohttp import web
@@ -29,24 +31,41 @@ class Supervisor:
         """Bring the set of workers in line with the connected users."""
         try:
             users = await self.trackhyggeren.connected_users()
-        except (aiohttp.ClientError, TimeoutError) as exc:
+        except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError) as exc:
             logger.warning("Could not list connected users: %s", exc)
             self.last_refresh_ok = False
             return
         self.last_refresh_ok = True
 
         wanted = {user.user_id: user for user in users}
+        stopped_tasks = []
         for user_id in list(self.workers):
             worker, task = self.workers[user_id]
             user = wanted.get(user_id)
             if task.done():
-                # A worker should never end; if one did, start it again.
-                logger.error(
-                    "Worker for %s had stopped; restarting it", worker.user.username
-                )
-                self._stop(user_id)
+                # A worker should never end; log any uncaught error and restart it.
+                if not task.cancelled():
+                    exc = task.exception()
+                    if exc is not None:
+                        logger.error(
+                            "Worker for %s crashed: %s; restarting it",
+                            worker.user.username,
+                            exc,
+                        )
+                    else:
+                        logger.error(
+                            "Worker for %s had stopped; restarting it",
+                            worker.user.username,
+                        )
+                else:
+                    logger.error(
+                        "Worker for %s had stopped; restarting it", worker.user.username
+                    )
+                stopped_tasks.append(self._stop(user_id))
             elif user is None or user.connection != worker.user.connection:
-                self._stop(user_id)
+                stopped_tasks.append(self._stop(user_id))
+        if stopped_tasks:
+            await asyncio.gather(*stopped_tasks, return_exceptions=True)
         for user_id, user in wanted.items():
             if user_id not in self.workers:
                 worker = UserWorker(user, self.session, self.trackhyggeren, self.config)
@@ -58,6 +77,13 @@ class Supervisor:
         worker, task = self.workers.pop(user_id)
         task.cancel()
         logger.info("Stopped worker for %s", worker.user.username)
+        return task
+
+    async def stop_all(self):
+        """Cancel and await all active user workers."""
+        tasks = [self._stop(uid) for uid in list(self.workers)]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def run(self):
         """Refresh the user list forever."""
@@ -86,7 +112,13 @@ async def main():
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     config = Config.from_env()
-    async with aiohttp.ClientSession(trust_env=True) as session:
+    session_kwargs = {
+        "trust_env": True,
+        "cookie_jar": aiohttp.DummyCookieJar(),
+        "connector": aiohttp.TCPConnector(limit=0),
+        "timeout": aiohttp.ClientTimeout(sock_connect=10),
+    }
+    async with aiohttp.ClientSession(**session_kwargs) as session:
         supervisor = Supervisor(
             config,
             session,
@@ -102,7 +134,19 @@ async def main():
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", config.port).start()  # noqa: S104
         logger.info("Bridge started; health on port %s", config.port)
-        await supervisor.run()
+
+        sup_task = asyncio.create_task(supervisor.run(), name="supervisor")
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(NotImplementedError):
+                loop.add_signal_handler(sig, sup_task.cancel)
+        try:
+            await sup_task
+        except asyncio.CancelledError:
+            logger.info("Shutting down bridge")
+        finally:
+            await supervisor.stop_all()
+            await runner.cleanup()
 
 
 if __name__ == "__main__":

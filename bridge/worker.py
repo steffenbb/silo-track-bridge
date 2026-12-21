@@ -65,9 +65,9 @@ class UserWorker:
             await self._realtime()
         except silo.RealtimeRefusedError as refused:
             logger.info(
-                "Realtime refused for %s (%s); polling instead",
+                "Realtime refused for %s (%r); polling instead",
                 self.user.username,
-                refused,
+                str(refused),
             )
             refused_realtime = True
         except silo.KeyRejectedError:
@@ -124,7 +124,14 @@ class UserWorker:
                 await self.trackhyggeren.relay(self.user.user_id, events)
             except (aiohttp.ClientError, TimeoutError) as exc:
                 logger.warning("Relay for %s failed: %s", self.user.username, exc)
-                await asyncio.sleep(2**attempt)
+                if (
+                    isinstance(exc, aiohttp.ClientResponseError)
+                    and 400 <= exc.status < 500  # noqa: PLR2004
+                    and exc.status not in (408, 429)
+                ):
+                    break
+                if attempt < 2:  # noqa: PLR2004
+                    await asyncio.sleep(2**attempt)
             else:
                 return
         # TrackHyggeren's periodic sync picks the watch up later.
@@ -132,5 +139,5 @@ class UserWorker:
 
     async def _report(self, error):
         if error != self._reported_error:
-            await self.trackhyggeren.report(self.user.user_id, error=error)
-            self._reported_error = error
+            if await self.trackhyggeren.report(self.user.user_id, error=error):
+                self._reported_error = error

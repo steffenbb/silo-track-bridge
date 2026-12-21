@@ -133,3 +133,76 @@ async def test_supervisor_restarts_a_dead_worker(world, session, trackhyggeren, 
     new_task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await new_task
+
+
+async def test_secrets_omitted_from_repr(config, user):
+    """Secrets must not appear in Config or SiloUser repr()."""
+    assert config.bridge_secret not in repr(config)
+    assert user.api_key not in repr(user)
+
+
+async def test_invalid_user_id_and_silo_url_rejected(session, trackhyggeren, user):
+    """Non-int user_id and non-http(s) Silo URLs raise ClientError."""
+    import aiohttp
+
+    from bridge import silo
+
+    with pytest.raises(aiohttp.ClientError):
+        await trackhyggeren.relay("../admin", [])
+    with pytest.raises(aiohttp.ClientError):
+        await trackhyggeren.request_sync(True)
+
+    bad_user = type(user)(
+        user_id=1,
+        username="alex",
+        silo_url="ftp://example.com",
+        api_key="sa_x",
+        profile_id="p1",
+    )
+    with pytest.raises(aiohttp.ClientError):
+        await silo.mint_ticket(session, bad_user)
+    with pytest.raises(aiohttp.ClientError):
+        await silo.listen(session, user, "bad ticket\r\n", lambda _e: None)
+
+
+async def test_report_retries_after_transient_failure(
+    session, trackhyggeren, config, user
+):
+    """A failed status report must not suppress future attempts to report the same error."""
+    worker = UserWorker(user, session, trackhyggeren, config)
+    calls = []
+
+    async def flaky_report(user_id, *, error):
+        calls.append(error)
+        return len(calls) > 1
+
+    trackhyggeren.report = flaky_report
+    await worker._report("oops")
+    assert worker._reported_error is None
+    await worker._report("oops")
+    assert worker._reported_error == "oops"
+    assert calls == ["oops", "oops"]
+
+
+async def test_relay_does_not_retry_client_400(session, trackhyggeren, config, user):
+    """Non-retryable 4xx responses abort relay immediately without sleeping."""
+    import aiohttp
+    from yarl import URL
+
+    worker = UserWorker(user, session, trackhyggeren, config)
+    attempts = 0
+    req_info = aiohttp.RequestInfo(
+        url=URL("http://example.invalid/events"), method="POST", headers={}
+    )
+
+    async def bad_request(_user_id, _events):
+        nonlocal attempts
+        attempts += 1
+        raise aiohttp.ClientResponseError(
+            request_info=req_info, history=(), status=400, message="Bad Request"
+        )
+
+    trackhyggeren.relay = bad_request
+    await worker._relay([{"type": "event"}])
+    assert attempts == 1
+
