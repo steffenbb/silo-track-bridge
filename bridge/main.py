@@ -8,27 +8,27 @@ import aiohttp
 from aiohttp import web
 
 from bridge.config import Config
-from bridge.trackhyggeren import TrackHyggeren
+from bridge.silotrack import SiloTrack
 from bridge.worker import UserWorker
 
 logger = logging.getLogger(__name__)
 
 
 class Supervisor:
-    """Starts, restarts and stops user workers as TrackHyggeren's list changes."""
+    """Starts, restarts and stops user workers as SiloTrack's list changes."""
 
-    def __init__(self, config, session, trackhyggeren):
+    def __init__(self, config, session, silotrack):
         """Start with no workers."""
         self.config = config
         self.session = session
-        self.trackhyggeren = trackhyggeren
+        self.silotrack = silotrack
         self.workers = {}  # user_id -> (worker, task)
         self.last_refresh_ok = False
 
     async def refresh(self):
         """Bring the set of workers in line with the connected users."""
         try:
-            users = await self.trackhyggeren.connected_users()
+            users = await self.silotrack.connected_users()
         except (aiohttp.ClientError, TimeoutError) as exc:
             logger.warning("Could not list connected users: %s", exc)
             self.last_refresh_ok = False
@@ -49,7 +49,7 @@ class Supervisor:
                 self._stop(user_id)
         for user_id, user in wanted.items():
             if user_id not in self.workers:
-                worker = UserWorker(user, self.session, self.trackhyggeren, self.config)
+                worker = UserWorker(user, self.session, self.silotrack, self.config)
                 task = asyncio.create_task(worker.run(), name=f"user-{user_id}")
                 self.workers[user_id] = (worker, task)
                 logger.info("Started worker for %s", user.username)
@@ -68,7 +68,7 @@ class Supervisor:
     def status(self):
         """Summarise the workers for the health endpoint, without secrets."""
         return {
-            "trackhyggeren_reachable": self.last_refresh_ok,
+            "silotrack_reachable": self.last_refresh_ok,
             "users": {
                 worker.user.username: {
                     "mode": worker.mode,
@@ -90,7 +90,7 @@ async def main():
         supervisor = Supervisor(
             config,
             session,
-            TrackHyggeren(session, config.trackhyggeren_url, config.bridge_secret),
+            SiloTrack(session, config.silotrack_url, config.bridge_secret),
         )
 
         async def health(_request):

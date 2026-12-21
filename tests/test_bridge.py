@@ -19,10 +19,10 @@ async def run_for(coroutine, seconds):
 
 
 async def test_realtime_relays_events_and_reconnects(
-    world, session, trackhyggeren, config, user
+    world, session, silotrack, config, user
 ):
-    """Events reach TrackHyggeren, and a lifetime close leads to a new ticket."""
-    worker = UserWorker(user, session, trackhyggeren, config)
+    """Events reach SiloTrack, and a lifetime close leads to a new ticket."""
+    worker = UserWorker(user, session, silotrack, config)
 
     await run_for(worker.run(), 0.5)
 
@@ -34,11 +34,11 @@ async def test_realtime_relays_events_and_reconnects(
 
 
 async def test_refused_realtime_falls_back_to_polling(
-    world, session, trackhyggeren, config, user
+    world, session, silotrack, config, user
 ):
-    """When Silo refuses tickets, TrackHyggeren is asked to sync regularly."""
+    """When Silo refuses tickets, SiloTrack is asked to sync regularly."""
     world.ticket_status = 403
-    worker = UserWorker(user, session, trackhyggeren, config)
+    worker = UserWorker(user, session, silotrack, config)
 
     await run_for(worker.run(), 0.3)
 
@@ -47,10 +47,10 @@ async def test_refused_realtime_falls_back_to_polling(
     assert world.relayed == []
 
 
-async def test_rejected_key_is_reported(world, session, trackhyggeren, config, user):
+async def test_rejected_key_is_reported(world, session, silotrack, config, user):
     """A key Silo refuses outright shows up as an error for the user."""
     world.ticket_status = 401
-    worker = UserWorker(user, session, trackhyggeren, config)
+    worker = UserWorker(user, session, silotrack, config)
 
     await run_for(worker.run(), 0.2)
 
@@ -58,10 +58,10 @@ async def test_rejected_key_is_reported(world, session, trackhyggeren, config, u
     assert world.statuses == [KEY_REJECTED_MESSAGE]
 
 
-async def test_deleted_key_closes_for_good(world, session, trackhyggeren, config, user):
+async def test_deleted_key_closes_for_good(world, session, silotrack, config, user):
     """A 4002 close means the key is gone; the user is told."""
     world.close_code = 4002
-    worker = UserWorker(user, session, trackhyggeren, config)
+    worker = UserWorker(user, session, silotrack, config)
 
     await run_for(worker.run(), 0.3)
 
@@ -70,10 +70,10 @@ async def test_deleted_key_closes_for_good(world, session, trackhyggeren, config
     assert world.tickets_minted <= 3
 
 
-async def test_supervisor_follows_the_user_list(world, session, trackhyggeren, config):
+async def test_supervisor_follows_the_user_list(world, session, silotrack, config):
     """Workers start for new users, restart on a new key and stop on removal."""
     world.ticket_status = 403  # keep workers in the cheap polling mode
-    supervisor = Supervisor(config, session, trackhyggeren)
+    supervisor = Supervisor(config, session, silotrack)
 
     await supervisor.refresh()
     first_worker, _ = supervisor.workers[1]
@@ -89,13 +89,13 @@ async def test_supervisor_follows_the_user_list(world, session, trackhyggeren, c
 
 
 async def test_worker_survives_a_timeout_while_polling(
-    world, session, trackhyggeren, config, user
+    world, session, silotrack, config, user
 ):
-    """A timed-out sync request (TrackHyggeren restarting) must not end the worker."""
+    """A timed-out sync request (SiloTrack restarting) must not end the worker."""
     world.ticket_status = 403
-    worker = UserWorker(user, session, trackhyggeren, config)
+    worker = UserWorker(user, session, silotrack, config)
     calls = 0
-    real_request_sync = trackhyggeren.request_sync
+    real_request_sync = silotrack.request_sync
 
     async def flaky_request_sync(user_id):
         nonlocal calls
@@ -104,7 +104,7 @@ async def test_worker_survives_a_timeout_while_polling(
             raise TimeoutError
         await real_request_sync(user_id)
 
-    trackhyggeren.request_sync = flaky_request_sync
+    silotrack.request_sync = flaky_request_sync
     task = asyncio.create_task(worker.run())
     await asyncio.sleep(0.3)
 
@@ -115,10 +115,10 @@ async def test_worker_survives_a_timeout_while_polling(
         await task
 
 
-async def test_supervisor_restarts_a_dead_worker(world, session, trackhyggeren, config):
+async def test_supervisor_restarts_a_dead_worker(world, session, silotrack, config):
     """A worker task that ended is replaced on the next refresh."""
     world.ticket_status = 403
-    supervisor = Supervisor(config, session, trackhyggeren)
+    supervisor = Supervisor(config, session, silotrack)
     await supervisor.refresh()
     dead_worker, dead_task = supervisor.workers[1]
     dead_task.cancel()

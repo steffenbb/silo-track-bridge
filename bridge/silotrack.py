@@ -1,4 +1,4 @@
-"""The TrackHyggeren endpoints the bridge calls, guarded by the shared secret."""
+"""The SiloTrack endpoints the bridge calls, guarded by the shared secret."""
 
 import logging
 from dataclasses import dataclass
@@ -12,7 +12,7 @@ TIMEOUT = aiohttp.ClientTimeout(total=20)
 
 @dataclass(frozen=True)
 class SiloUser:
-    """A TrackHyggeren user with a Silo connection."""
+    """A SiloTrack user with a Silo connection."""
 
     user_id: int
     username: str
@@ -26,11 +26,11 @@ class SiloUser:
         return (self.silo_url, self.api_key, self.profile_id)
 
 
-class TrackHyggeren:
-    """Client for TrackHyggeren's /bridge/silo endpoints."""
+class SiloTrack:
+    """Client for SiloTrack's /bridge/silo endpoints."""
 
     def __init__(self, session, base_url, secret):
-        """Remember where TrackHyggeren is and how to authenticate."""
+        """Remember where SiloTrack is and how to authenticate."""
         self.session = session
         self.base_url = base_url
         self.headers = {"Authorization": f"Bearer {secret}"}
@@ -59,7 +59,7 @@ class TrackHyggeren:
         ]
 
     async def relay(self, user_id, events):
-        """Hand realtime events to TrackHyggeren, which records them."""
+        """Hand realtime events to SiloTrack, which records them."""
         async with self.session.post(
             self._url(f"/users/{user_id}/events"),
             headers=self.headers,
@@ -69,7 +69,7 @@ class TrackHyggeren:
             response.raise_for_status()
 
     async def request_sync(self, user_id):
-        """Ask TrackHyggeren to catch the user up from Silo's history."""
+        """Ask SiloTrack to catch the user up from Silo's history."""
         async with self.session.post(
             self._url(f"/users/{user_id}/sync"),
             headers=self.headers,
