@@ -1,0 +1,22 @@
+[project]
+name = "silo-yamtrack-bridge"
+version = "0.1.0"
+description = "Relays Silo realtime watch events to TrackHyggeren"
+requires-python = ">=3.12"
+dependencies = ["aiohttp==3.11.18"]
+
+[dependency-groups]
+dev = ["pytest==8.3.5", "pytest-asyncio==0.26.0", "ruff==0.11.8"]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "PL", "RUF", "ASYNC"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "E501", "PLR2004"]
