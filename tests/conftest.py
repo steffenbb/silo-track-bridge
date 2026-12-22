@@ -28,6 +28,7 @@ class FakeWorld:
             },
         ]
         self.ticket_status = 200
+        self.ticket_headers = {}
         self.close_code = 4003
         self.events_to_send = [
             {
@@ -46,6 +47,7 @@ class FakeWorld:
         self.tickets_minted = 0
         self.subscribes = []
         self.relayed = []
+        self.relay_batches = []
         self.syncs = []
         self.statuses = []
         self.relayed_event = asyncio.Event()
@@ -72,9 +74,11 @@ class FakeWorld:
 
     async def relay(self, request):
         assert self._authorized(request)
-        self.relayed.extend((await request.json())["events"])
+        batch = (await request.json())["events"]
+        self.relay_batches.append(batch)
+        self.relayed.extend(batch)
         self.relayed_event.set()
-        return web.json_response({"queued": 1}, status=202)
+        return web.json_response({"queued": len(batch)}, status=202)
 
     async def sync(self, request):
         assert self._authorized(request)
@@ -87,10 +91,14 @@ class FakeWorld:
         return web.Response(status=204)
 
     async def ticket(self, request):
-        assert request.headers["Authorization"] == "Bearer sa_one"
-        assert request.headers["X-Profile-Id"] == "p1"
+        assert request.headers["Authorization"].startswith("Bearer ")
+        assert request.headers["X-Profile-Id"]
         if self.ticket_status != 200:
-            return web.Response(status=self.ticket_status, text="refused")
+            return web.Response(
+                status=self.ticket_status,
+                text="refused",
+                headers=self.ticket_headers,
+            )
         self.tickets_minted += 1
         return web.json_response(
             {
@@ -149,6 +157,8 @@ def config(server):
         fallback_sync_seconds=0.02,
         realtime_retry_seconds=0.1,
         max_backoff_seconds=0.05,
+        min_sync_cooldown_seconds=0,
+        startup_stagger_seconds=0,
     )
 
 

@@ -279,7 +279,7 @@ async def test_rapid_and_unexpected_ws_disconnects_backoff(
     close_codes = iter([1006, 4003, None, 1000])
     sleeps = []
 
-    async def fake_mint_ticket(_session, _user):
+    async def fake_mint_ticket(_session, _user, **_kwargs):
         return "t1"
 
     async def fake_listen(_session, _user, _ticket, _on_events, on_connected=None):
@@ -295,7 +295,7 @@ async def test_rapid_and_unexpected_ws_disconnects_backoff(
 
     monkeypatch.setattr(silo, "mint_ticket", fake_mint_ticket)
     monkeypatch.setattr(silo, "listen", fake_listen)
-    monkeypatch.setattr(worker_mod.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(worker_mod, "_sleep", fake_sleep)
 
     worker = UserWorker(user, session, silotrack, fast_config)
     with contextlib.suppress(asyncio.CancelledError):
@@ -307,23 +307,23 @@ async def test_rapid_and_unexpected_ws_disconnects_backoff(
         assert base * 0.85 <= actual <= base * 1.15
 
 
-async def test_stable_planned_close_resets_backoff_without_sleep(
+async def test_stable_planned_close_uses_short_jittered_delay(
     monkeypatch, session, silotrack, config, user
 ):
-    """A planned 4003 close after >= STABLE_SESSION_SECONDS reconnects immediately."""
+    """A planned 4003 close after >= STABLE_SESSION_SECONDS resets backoff and jitters 1-5s."""
     from dataclasses import replace
 
     from bridge import silo
     from bridge import worker as worker_mod
 
-    fast_config = replace(config, max_backoff_seconds=1.0)
-    monkeypatch.setattr(worker_mod, "RECONNECT_BASE_SECONDS", 0.05)
+    prod_backoff_config = replace(config, max_backoff_seconds=300.0)
+    monkeypatch.setattr(worker_mod, "RECONNECT_BASE_SECONDS", 1.0)
     monkeypatch.setattr(worker_mod, "STABLE_SESSION_SECONDS", 0.0)
 
     calls = 0
     sleeps = []
 
-    async def fake_mint_ticket(_session, _user):
+    async def fake_mint_ticket(_session, _user, **_kwargs):
         return "t1"
 
     async def fake_listen(_session, _user, _ticket, _on_events, on_connected=None):
@@ -331,7 +331,7 @@ async def test_stable_planned_close_resets_backoff_without_sleep(
         calls += 1
         if on_connected is not None:
             await on_connected()
-        if calls == 1:
+        if calls <= 2:
             return 4003
         raise asyncio.CancelledError
 
@@ -340,14 +340,15 @@ async def test_stable_planned_close_resets_backoff_without_sleep(
 
     monkeypatch.setattr(silo, "mint_ticket", fake_mint_ticket)
     monkeypatch.setattr(silo, "listen", fake_listen)
-    monkeypatch.setattr(worker_mod.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(worker_mod, "_sleep", fake_sleep)
 
-    worker = UserWorker(user, session, silotrack, fast_config)
+    worker = UserWorker(user, session, silotrack, prod_backoff_config)
     with contextlib.suppress(asyncio.CancelledError):
         await worker.run()
 
-    assert calls == 2
-    assert sleeps == []
+    assert calls == 3
+    assert len(sleeps) == 2
+    assert all(1.0 <= delay <= 5.0 for delay in sleeps)
 
 
 async def test_relay_queue_does_not_block_ws_reading(
@@ -414,7 +415,7 @@ async def test_realtime_connects_before_requesting_sync(
 
     order = []
 
-    async def fake_mint_ticket(_session, _user):
+    async def fake_mint_ticket(_session, _user, **_kwargs):
         order.append("mint_ticket")
         return "t1"
 
@@ -525,3 +526,508 @@ async def test_allow_redirects_false_and_ws_max_msg_size(
             await silo.mint_ticket(session, redirect_user)
     finally:
         await redirect_server.close()
+
+
+async def test_config_defaults_and_fallback_zero(monkeypatch):
+    """Config.from_env uses reduced defaults and accepts FALLBACK_SYNC_SECONDS=0."""
+    from bridge.config import Config
+
+    for var in (
+        "USERS_REFRESH_SECONDS",
+        "FALLBACK_SYNC_SECONDS",
+        "REALTIME_RETRY_SECONDS",
+        "MAX_BACKOFF_SECONDS",
+        "MIN_SYNC_COOLDOWN_SECONDS",
+        "STARTUP_STAGGER_SECONDS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("SILOTRACK_URL", "http://silotrack:8000")
+    monkeypatch.setenv("SILO_BRIDGE_SECRET", "s3cr3t")
+
+    cfg = Config.from_env()
+    assert cfg.users_refresh_seconds == 300
+    assert cfg.fallback_sync_seconds == 900
+    assert cfg.min_sync_cooldown_seconds == 300
+    assert cfg.startup_stagger_seconds == 30
+
+    monkeypatch.setenv("FALLBACK_SYNC_SECONDS", "0")
+    monkeypatch.setenv("MIN_SYNC_COOLDOWN_SECONDS", "0")
+    monkeypatch.setenv("STARTUP_STAGGER_SECONDS", "0")
+    cfg_zero = Config.from_env()
+    assert cfg_zero.fallback_sync_seconds == 0
+    assert cfg_zero.min_sync_cooldown_seconds == 0
+    assert cfg_zero.startup_stagger_seconds == 0
+
+
+async def test_fallback_sync_zero_disables_bridge_polling_syncs(
+    monkeypatch, world, session, config, user
+):
+    """FALLBACK_SYNC_SECONDS=0 sleeps realtime_retry_seconds without firing /sync."""
+    from dataclasses import replace
+
+    from bridge import worker as worker_mod
+    from bridge.silotrack import SiloTrack
+
+    world.ticket_status = 403
+    no_poll_config = replace(
+        config, fallback_sync_seconds=0, realtime_retry_seconds=100.0
+    )
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(worker_mod, "_sleep", fake_sleep)
+
+    client = SiloTrack(
+        session, no_poll_config.silotrack_url, no_poll_config.bridge_secret
+    )
+    worker = UserWorker(user, session, client, no_poll_config)
+    with contextlib.suppress(asyncio.CancelledError):
+        await worker.run()
+
+    assert worker.mode == "polling"
+    assert world.syncs == []
+    assert len(sleeps) == 1
+    assert 85.0 <= sleeps[0] <= 115.0
+
+
+async def test_clean_4003_reconnect_skips_sync_when_downtime_short(
+    monkeypatch, session, silotrack, config, user
+):
+    """Clean <10s 4003 rotations skip _schedule_sync even when cooldown is 0."""
+    from dataclasses import replace
+
+    from bridge import silo
+    from bridge import worker as worker_mod
+
+    now = [1000.0]
+    monkeypatch.setattr(worker_mod, "_monotonic", lambda: now[0])
+    sync_calls = []
+
+    async def fake_mint_ticket(_session, _user, **_kwargs):
+        return "t1"
+
+    async def fake_report(_user_id, *, error):
+        return True
+
+    async def fake_request_sync(user_id):
+        sync_calls.append((user_id, now[0]))
+
+    async def fake_listen(_session, _user, _ticket, _on_events, on_connected=None):
+        if on_connected is not None:
+            await on_connected()
+        await asyncio.sleep(0)
+        return 4003
+
+    monkeypatch.setattr(silo, "mint_ticket", fake_mint_ticket)
+    monkeypatch.setattr(silo, "listen", fake_listen)
+    silotrack.report = fake_report
+    silotrack.request_sync = fake_request_sync
+
+    worker = UserWorker(
+        user, session, silotrack, replace(config, min_sync_cooldown_seconds=0)
+    )
+    # First connect -> syncs.
+    await worker._realtime()
+    await worker.stop()
+    assert len(sync_calls) == 1
+
+    # Immediate reconnect 2s after 4003 -> skipped.
+    now[0] += 2.0
+    await worker._realtime()
+    await worker.stop()
+    assert len(sync_calls) == 1
+
+    # Reconnect 15s after 4003 -> downtime >= 10s, so it syncs.
+    now[0] += 15.0
+    await worker._realtime()
+    await worker.stop()
+    assert len(sync_calls) == 2
+
+
+async def test_sync_cooldown_skips_reconnect_sync_until_elapsed(
+    monkeypatch, session, silotrack, config, user
+):
+    """Non-4003 disconnects skip _schedule_sync while within MIN_SYNC_COOLDOWN_SECONDS."""
+    from dataclasses import replace
+
+    from bridge import silo
+    from bridge import worker as worker_mod
+
+    now = [1000.0]
+    monkeypatch.setattr(worker_mod, "_monotonic", lambda: now[0])
+    sync_calls = []
+
+    async def fake_mint_ticket(_session, _user, **_kwargs):
+        return "t1"
+
+    async def fake_report(_user_id, *, error):
+        return True
+
+    async def fake_request_sync(user_id):
+        sync_calls.append((user_id, now[0]))
+
+    async def fake_listen(_session, _user, _ticket, _on_events, on_connected=None):
+        if on_connected is not None:
+            await on_connected()
+        await asyncio.sleep(0)
+        return 1006
+
+    monkeypatch.setattr(silo, "mint_ticket", fake_mint_ticket)
+    monkeypatch.setattr(silo, "listen", fake_listen)
+    silotrack.report = fake_report
+    silotrack.request_sync = fake_request_sync
+
+    worker = UserWorker(
+        user, session, silotrack, replace(config, min_sync_cooldown_seconds=300)
+    )
+    await worker._realtime()
+    await worker.stop()
+    assert len(sync_calls) == 1
+
+    # 60s later (< 300s cooldown) -> skipped even though close code was 1006.
+    now[0] += 60.0
+    await worker._realtime()
+    await worker.stop()
+    assert len(sync_calls) == 1
+
+    # 301s after first sync -> cooldown expired, sync runs again.
+    now[0] += 241.0
+    await worker._realtime()
+    await worker.stop()
+    assert len(sync_calls) == 2
+
+
+async def test_60s_session_does_not_reset_backoff(
+    monkeypatch, session, silotrack, config, user
+):
+    """STABLE_SESSION_SECONDS=300 prevents 60-90s proxy drops from resetting backoff."""
+    from dataclasses import replace
+
+    from bridge import silo
+    from bridge import worker as worker_mod
+
+    assert worker_mod.STABLE_SESSION_SECONDS == 300.0
+    now = [100.0]
+    monkeypatch.setattr(worker_mod, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(worker_mod, "RECONNECT_BASE_SECONDS", 1.0)
+
+    sleeps = []
+    calls = 0
+
+    async def fake_mint_ticket(_session, _user, **_kwargs):
+        return "t1"
+
+    async def fake_listen(_session, _user, _ticket, _on_events, on_connected=None):
+        nonlocal calls
+        calls += 1
+        if calls > 3:
+            raise asyncio.CancelledError
+        if on_connected is not None:
+            await on_connected()
+        now[0] += 75.0  # 75s session: below 300s stability threshold
+        return 1006
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(silo, "mint_ticket", fake_mint_ticket)
+    monkeypatch.setattr(silo, "listen", fake_listen)
+    monkeypatch.setattr(worker_mod, "_sleep", fake_sleep)
+
+    worker = UserWorker(
+        user, session, silotrack, replace(config, max_backoff_seconds=300.0)
+    )
+    with contextlib.suppress(asyncio.CancelledError):
+        await worker.run()
+
+    assert len(sleeps) == 3
+    for actual, base in zip(sleeps, [1.0, 2.0, 4.0], strict=True):
+        assert base * 0.85 <= actual <= base * 1.15
+
+
+async def test_startup_stagger_spreads_workers(
+    monkeypatch, world, session, silotrack, config
+):
+    """Supervisor spreads startup delays across STARTUP_STAGGER_SECONDS."""
+    from dataclasses import replace
+
+    world.users = [
+        {
+            "user_id": idx,
+            "username": f"user{idx}",
+            "silo_api_key": f"sa_{idx}",
+            "silo_profile_id": f"p{idx}",
+        }
+        for idx in range(1, 6)
+    ]
+
+    recorded_delays = []
+
+    async def fake_run(self, *, startup_delay=None):
+        recorded_delays.append(startup_delay)
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(UserWorker, "run", fake_run)
+
+    staggered_config = replace(config, startup_stagger_seconds=30.0)
+    supervisor = Supervisor(staggered_config, session, silotrack)
+    await supervisor.refresh()
+    await asyncio.sleep(0)
+    await supervisor.stop_all()
+
+    assert len(recorded_delays) == 5
+    assert all(0.0 <= d <= 30.0 for d in recorded_delays)
+    # Stratified jitter spreads users into distinct 6s buckets across [0, 30].
+    assert recorded_delays == sorted(recorded_delays)
+    assert max(recorded_delays) - min(recorded_delays) > 12.0
+
+
+async def test_event_batching_and_progress_coalescing(session, silotrack, config, user):
+    """_relay_loop drains up to 50 events and coalesces consecutive progress frames."""
+
+    def _progress(content_id, pos, *, stopped=False, profile_id="p1"):
+        return {
+            "type": "event",
+            "channel": "user_state",
+            "event": "user_state.changed",
+            "data": {
+                "profile_id": profile_id,
+                "content_id": content_id,
+                "change": "progress",
+                "playback_stopped": stopped,
+                "position": pos,
+            },
+        }
+
+    def _watched(content_id, profile_id="p1"):
+        return {
+            "type": "event",
+            "channel": "user_state",
+            "event": "user_state.changed",
+            "data": {
+                "profile_id": profile_id,
+                "content_id": content_id,
+                "change": "watched",
+            },
+        }
+
+    batches = []
+    batch_received = asyncio.Event()
+
+    async def capture_relay(_user_id, events):
+        batches.append(events)
+        if len(batches) >= 2:
+            batch_received.set()
+
+    silotrack.relay = capture_relay
+    worker = UserWorker(user, session, silotrack, config)
+
+    # Queue 55 items BEFORE starting _relay_loop: first batch drains 50, second drains 5.
+    # First 50 items:
+    # - 10 consecutive progress(stopped=False) for movie-1 -> collapses to pos=9
+    # - 1 progress(stopped=True) for movie-1 -> kept
+    # - 1 watched for movie-1 -> kept
+    # - 5 consecutive progress(stopped=False) for movie-2 -> collapses to pos=4
+    # - 33 distinct content progress(stopped=False) -> all 33 kept
+    # Total in first batch: 1 + 1 + 1 + 1 + 33 = 37 frames in ONE relay call.
+    for i in range(10):
+        await worker._enqueue_events([_progress("movie-1", i, stopped=False)])
+    await worker._enqueue_events([_progress("movie-1", 10, stopped=True)])
+    await worker._enqueue_events([_watched("movie-1")])
+    for i in range(5):
+        await worker._enqueue_events([_progress("movie-2", i, stopped=False)])
+    for i in range(33):
+        await worker._enqueue_events([_progress(f"movie-extra-{i}", i, stopped=False)])
+    # Remaining 5 items in second batch: consecutive progress(stopped=False) -> 1 frame.
+    for i in range(5):
+        await worker._enqueue_events([_progress("movie-tail", i, stopped=False)])
+
+    relay_task = asyncio.create_task(worker._relay_loop())
+    try:
+        await asyncio.wait_for(batch_received.wait(), timeout=2.0)
+    finally:
+        relay_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await relay_task
+
+    assert len(batches) == 2
+    first_batch = batches[0]
+    assert len(first_batch) == 37
+    assert first_batch[0]["data"]["content_id"] == "movie-1"
+    assert first_batch[0]["data"]["position"] == 9
+    assert first_batch[0]["data"]["playback_stopped"] is False
+    assert first_batch[1]["data"]["content_id"] == "movie-1"
+    assert first_batch[1]["data"]["position"] == 10
+    assert first_batch[1]["data"]["playback_stopped"] is True
+    assert first_batch[2]["data"]["change"] == "watched"
+    assert first_batch[3]["data"]["content_id"] == "movie-2"
+    assert first_batch[3]["data"]["position"] == 4
+
+    second_batch = batches[1]
+    assert len(second_batch) == 1
+    assert second_batch[0]["data"]["content_id"] == "movie-tail"
+    assert second_batch[0]["data"]["position"] == 4
+
+
+async def test_silo_429_retry_after_and_shared_cooldown(
+    monkeypatch, world, session, config, user
+):
+    """Silo 429 Retry-After is clamped 1..600, honored in backoff, and shared across workers."""
+    from bridge import silo
+    from bridge import worker as worker_mod
+    from bridge.silotrack import SiloTrack, SiloUser
+
+    assert silo.parse_retry_after(None) is None
+    assert silo.parse_retry_after("") is None
+    assert silo.parse_retry_after("not-a-number") is None
+    assert silo.parse_retry_after("-5") is None
+    assert silo.parse_retry_after("0") == 1.0
+    assert silo.parse_retry_after("42") == 42.0
+    assert silo.parse_retry_after("9999") == 600.0
+
+    now = [500.0]
+    monkeypatch.setattr(silo, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(worker_mod, "_monotonic", lambda: now[0])
+
+    world.ticket_status = 429
+    world.ticket_headers = {"Retry-After": "45"}
+    worker_sleeps = []
+
+    async def fake_worker_sleep(delay):
+        worker_sleeps.append(delay)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(worker_mod, "_sleep", fake_worker_sleep)
+
+    client = SiloTrack(session, config.silotrack_url, config.bridge_secret)
+    worker_a = UserWorker(user, session, client, config)
+    with contextlib.suppress(asyncio.CancelledError):
+        await worker_a.run()
+
+    assert worker_sleeps == [45.0]
+    assert silo.get_rate_limit_state(session).remaining() == 45.0
+
+    # Worker B sharing the same session waits out remaining cooldown before mint_ticket.
+    now[0] += 10.0  # 35s remaining
+    mint_called_at = []
+    b_sleeps = []
+
+    async def fake_b_sleep(delay):
+        b_sleeps.append(delay)
+        now[0] += delay
+
+    async def spy_mint_ticket(_session, _user, **_kwargs):
+        mint_called_at.append(now[0])
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(worker_mod, "_sleep", fake_b_sleep)
+    monkeypatch.setattr(silo, "mint_ticket", spy_mint_ticket)
+
+    user_b = SiloUser(
+        user_id=2,
+        username="sam",
+        silo_url=user.silo_url,
+        api_key="sa_two",
+        profile_id="p2",
+    )
+    worker_b = UserWorker(user_b, session, client, config)
+    with contextlib.suppress(asyncio.CancelledError):
+        await worker_b.run()
+
+    assert b_sleeps == [35.0]
+    assert mint_called_at == [545.0]
+
+
+async def test_silotrack_503_retry_after_honored_in_relay(
+    monkeypatch, session, config, user
+):
+    """SiloTrack 503 with Retry-After is honored by UserWorker._relay()."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from bridge import worker as worker_mod
+    from bridge.silotrack import SiloTrack
+
+    relay_attempts = 0
+    relay_sleeps = []
+
+    async def flaky_events_handler(_request):
+        nonlocal relay_attempts
+        relay_attempts += 1
+        if relay_attempts == 1:
+            return web.Response(status=503, headers={"Retry-After": "7"})
+        return web.json_response({"queued": 1}, status=202)
+
+    async def fake_relay_sleep(delay):
+        relay_sleeps.append(delay)
+
+    monkeypatch.setattr(worker_mod, "_sleep", fake_relay_sleep)
+
+    retry_app = web.Application()
+    retry_app.router.add_post("/bridge/silo/users/1/events", flaky_events_handler)
+    retry_server = TestServer(retry_app)
+    await retry_server.start_server()
+    try:
+        base = str(retry_server.make_url("")).rstrip("/")
+        retry_client = SiloTrack(session, base, config.bridge_secret)
+        relay_worker = UserWorker(user, session, retry_client, config)
+        await relay_worker._relay([{"type": "event"}])
+    finally:
+        await retry_server.close()
+
+    assert relay_attempts == 2
+    assert relay_sleeps == [7.0]
+
+
+async def test_http_semaphore_gates_http_calls(session, config, user):
+    """Short-lived HTTP calls respect http_semaphore concurrency cap."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from bridge import silo
+    from bridge.silotrack import SiloTrack, SiloUser
+
+    in_flight = 0
+    max_in_flight = 0
+
+    async def slow_ok(_request):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        await asyncio.sleep(0.03)
+        in_flight -= 1
+        return web.json_response({"ticket": "t1"}, status=200)
+
+    app = web.Application()
+    app.router.add_post("/api/v2/events/ws-ticket", slow_ok)
+    app.router.add_post("/bridge/silo/users/1/sync", slow_ok)
+    app.router.add_post("/bridge/silo/users/1/events", slow_ok)
+    app.router.add_post("/bridge/silo/users/1/status", slow_ok)
+    test_server = TestServer(app)
+    await test_server.start_server()
+    try:
+        base = str(test_server.make_url("")).rstrip("/")
+        sem = asyncio.Semaphore(2)
+        client = SiloTrack(session, base, config.bridge_secret, http_semaphore=sem)
+        local_user = SiloUser(
+            user_id=1,
+            username="alex",
+            silo_url=base,
+            api_key="sa_one",
+            profile_id="p1",
+        )
+        await asyncio.gather(
+            silo.mint_ticket(session, local_user, http_semaphore=sem),
+            client.request_sync(1),
+            client.relay(1, []),
+            client.report(1, error=""),
+            client.request_sync(1),
+            silo.mint_ticket(session, local_user, http_semaphore=sem),
+        )
+    finally:
+        await test_server.close()
+
+    assert max_in_flight == 2

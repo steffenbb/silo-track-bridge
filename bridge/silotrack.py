@@ -1,13 +1,24 @@
 """The SiloTrack endpoints the bridge calls, guarded by the shared secret."""
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 
 import aiohttp
 
+from bridge.silo import (
+    HTTP_REDIRECT_MAX,
+    HTTP_REDIRECT_MIN,
+    HTTP_SERVICE_UNAVAILABLE,
+    HTTP_TOO_MANY_REQUESTS,
+    RateLimitedError,
+    parse_retry_after,
+)
+
 logger = logging.getLogger(__name__)
 
 TIMEOUT = aiohttp.ClientTimeout(total=20)
+HTTP_CONCURRENCY_LIMIT = 10
 
 
 def _require_int_id(user_id):
@@ -36,29 +47,41 @@ class SiloUser:
 class SiloTrack:
     """Client for SiloTrack's /bridge/silo endpoints."""
 
-    def __init__(self, session, base_url, secret):
+    def __init__(self, session, base_url, secret, *, http_semaphore=None):
         """Remember where SiloTrack is and how to authenticate."""
         self.session = session
         self.base_url = base_url
         self.headers = {"Authorization": f"Bearer {secret}"}
+        self.http_semaphore = (
+            http_semaphore
+            if http_semaphore is not None
+            else asyncio.Semaphore(HTTP_CONCURRENCY_LIMIT)
+        )
 
     def _url(self, path):
         return f"{self.base_url}/bridge/silo{path}"
 
     def _check_status(self, response, label):
-        if 300 <= response.status < 400:  # noqa: PLR2004
+        if response.status in (HTTP_TOO_MANY_REQUESTS, HTTP_SERVICE_UNAVAILABLE):
+            retry_after = parse_retry_after(response.headers.get("Retry-After"))
+            msg = f"SiloTrack {label} returned HTTP {response.status}"
+            raise RateLimitedError(msg, status=response.status, retry_after=retry_after)
+        if HTTP_REDIRECT_MIN <= response.status < HTTP_REDIRECT_MAX:
             msg = f"Unexpected redirect from SiloTrack {label} (HTTP {response.status})"
             raise aiohttp.ClientError(msg)
         response.raise_for_status()
 
     async def connected_users(self):
         """Return the users with a Silo connection."""
-        async with self.session.get(
-            self._url("/users"),
-            headers=self.headers,
-            timeout=TIMEOUT,
-            allow_redirects=False,
-        ) as response:
+        async with (
+            self.http_semaphore,
+            self.session.get(
+                self._url("/users"),
+                headers=self.headers,
+                timeout=TIMEOUT,
+                allow_redirects=False,
+            ) as response,
+        ):
             self._check_status(response, "/users")
             try:
                 body = await response.json()
@@ -95,37 +118,46 @@ class SiloTrack:
     async def relay(self, user_id, events):
         """Hand realtime events to SiloTrack, which records them."""
         uid = _require_int_id(user_id)
-        async with self.session.post(
-            self._url(f"/users/{uid}/events"),
-            headers=self.headers,
-            json={"events": events},
-            timeout=TIMEOUT,
-            allow_redirects=False,
-        ) as response:
+        async with (
+            self.http_semaphore,
+            self.session.post(
+                self._url(f"/users/{uid}/events"),
+                headers=self.headers,
+                json={"events": events},
+                timeout=TIMEOUT,
+                allow_redirects=False,
+            ) as response,
+        ):
             self._check_status(response, "/events")
 
     async def request_sync(self, user_id):
         """Ask SiloTrack to catch the user up from Silo's history."""
         uid = _require_int_id(user_id)
-        async with self.session.post(
-            self._url(f"/users/{uid}/sync"),
-            headers=self.headers,
-            timeout=TIMEOUT,
-            allow_redirects=False,
-        ) as response:
+        async with (
+            self.http_semaphore,
+            self.session.post(
+                self._url(f"/users/{uid}/sync"),
+                headers=self.headers,
+                timeout=TIMEOUT,
+                allow_redirects=False,
+            ) as response,
+        ):
             self._check_status(response, "/sync")
 
     async def report(self, user_id, *, error):
         """Report a connection problem (or "" to clear it). Returns True on success."""
         try:
             uid = _require_int_id(user_id)
-            async with self.session.post(
-                self._url(f"/users/{uid}/status"),
-                headers=self.headers,
-                json={"error": error},
-                timeout=TIMEOUT,
-                allow_redirects=False,
-            ) as response:
+            async with (
+                self.http_semaphore,
+                self.session.post(
+                    self._url(f"/users/{uid}/status"),
+                    headers=self.headers,
+                    json={"error": error},
+                    timeout=TIMEOUT,
+                    allow_redirects=False,
+                ) as response,
+            ):
                 self._check_status(response, "/status")
         except (aiohttp.ClientError, TimeoutError) as exc:
             logger.warning("Could not report status for user %s: %s", user_id, exc)

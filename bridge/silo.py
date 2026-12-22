@@ -1,19 +1,34 @@
 """Silo's realtime events socket, authenticated with a user's API key."""
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
+import time
+import weakref
 from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 
 logger = logging.getLogger(__name__)
 
+_monotonic = time.monotonic
+_sleep = asyncio.sleep
+
 TIMEOUT = aiohttp.ClientTimeout(total=20)
 WS_HANDSHAKE_TIMEOUT = 20
 MAX_ERROR_BODY_BYTES = 1024
 MAX_WS_MSG_SIZE = 262_144
+MIN_RETRY_AFTER_SECONDS = 1.0
+MAX_RETRY_AFTER_SECONDS = 600.0
+DEFAULT_429_COOLDOWN_SECONDS = 30.0
+HTTP_REDIRECT_MIN = 300
+HTTP_REDIRECT_MAX = 400
+HTTP_UNAUTHORIZED = 401
+HTTP_FORBIDDEN = 403
+HTTP_TOO_MANY_REQUESTS = 429
+HTTP_SERVICE_UNAVAILABLE = 503
 _TICKET_RE = re.compile(r"^[A-Za-z0-9._~+-]+$")
 
 # Close codes from Silo's realtime API (docs/realtime-api.md)
@@ -29,6 +44,65 @@ class RealtimeRefusedError(Exception):
 
 class KeyRejectedError(Exception):
     """Silo no longer accepts the key; only a new key from the user helps."""
+
+
+class RateLimitedError(aiohttp.ClientError):
+    """HTTP 429 or 503 response carrying an optional parsed Retry-After delay."""
+
+    def __init__(self, message, *, status, retry_after=None):
+        """Record the HTTP status and clamped Retry-After seconds (if provided)."""
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+
+def parse_retry_after(header_value):
+    """Parse an integer Retry-After header (seconds), clamped to 1..600."""
+    if header_value is None:
+        return None
+    raw = str(header_value).strip()
+    if not raw:
+        return None
+    try:
+        seconds = int(raw)
+    except ValueError:
+        return None
+    if seconds < 0:
+        return None
+    return float(max(MIN_RETRY_AFTER_SECONDS, min(MAX_RETRY_AFTER_SECONDS, seconds)))
+
+
+class SiloRateLimitState:
+    """Shared Silo HTTP 429 cooldown timestamp across workers on a session."""
+
+    def __init__(self):
+        """Start with no active cooldown."""
+        self.cooldown_until = 0.0
+
+    def record_cooldown(self, seconds):
+        """Extend the shared cooldown window by at least `seconds` from now."""
+        until = _monotonic() + max(0.0, float(seconds))
+        self.cooldown_until = max(self.cooldown_until, until)
+        return self.cooldown_until
+
+    def remaining(self):
+        """Return seconds remaining in the shared cooldown window."""
+        return max(0.0, self.cooldown_until - _monotonic())
+
+
+_SESSION_RATE_LIMITS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def get_rate_limit_state(session):
+    """Return the shared SiloRateLimitState associated with `session`."""
+    try:
+        state = _SESSION_RATE_LIMITS.get(session)
+    except TypeError:
+        return SiloRateLimitState()
+    if state is None:
+        state = SiloRateLimitState()
+        _SESSION_RATE_LIMITS[session] = state
+    return state
 
 
 def _validate_http_url(raw_url):
@@ -59,25 +133,52 @@ def _ws_endpoint(raw_url):
     )
 
 
-async def mint_ticket(session, user):
+def _raise_rate_limit(session, status, headers, label, *, cause=None):
+    retry_after = parse_retry_after(headers.get("Retry-After"))
+    if status == HTTP_TOO_MANY_REQUESTS:
+        get_rate_limit_state(session).record_cooldown(
+            retry_after if retry_after is not None else DEFAULT_429_COOLDOWN_SECONDS
+        )
+    msg = f"Silo {label} returned HTTP {status}"
+    err = RateLimitedError(msg, status=status, retry_after=retry_after)
+    if cause is not None:
+        raise err from cause
+    raise err
+
+
+async def mint_ticket(session, user, *, http_semaphore=None):
     """Return a single-use ticket for one events-socket handshake."""
     _validate_http_url(user.silo_url)
-    async with session.post(
-        f"{user.silo_url}/api/v2/events/ws-ticket",
-        headers={
-            "Authorization": f"Bearer {user.api_key}",
-            "X-Profile-Id": user.profile_id,
-        },
-        timeout=TIMEOUT,
-        allow_redirects=False,
-    ) as response:
-        if response.status == 401:  # noqa: PLR2004
+    state = get_rate_limit_state(session)
+    while True:
+        remaining = state.remaining()
+        if remaining <= 0:
+            break
+        logger.info("Waiting %.1fs for shared Silo 429 cooldown", remaining)
+        await _sleep(remaining)
+
+    slot = http_semaphore if http_semaphore is not None else contextlib.nullcontext()
+    async with (
+        slot,
+        session.post(
+            f"{user.silo_url}/api/v2/events/ws-ticket",
+            headers={
+                "Authorization": f"Bearer {user.api_key}",
+                "X-Profile-Id": user.profile_id,
+            },
+            timeout=TIMEOUT,
+            allow_redirects=False,
+        ) as response,
+    ):
+        if response.status == HTTP_UNAUTHORIZED:
             raise KeyRejectedError
-        if response.status == 403:  # noqa: PLR2004
+        if response.status == HTTP_FORBIDDEN:
             raw = await response.content.read(MAX_ERROR_BODY_BYTES)
             body = raw.decode("utf-8", errors="replace")[:300]
             raise RealtimeRefusedError(body)
-        if 300 <= response.status < 400:  # noqa: PLR2004
+        if response.status in (HTTP_TOO_MANY_REQUESTS, HTTP_SERVICE_UNAVAILABLE):
+            _raise_rate_limit(session, response.status, response.headers, "ws-ticket")
+        if HTTP_REDIRECT_MIN <= response.status < HTTP_REDIRECT_MAX:
             msg = f"Unexpected redirect from Silo ws-ticket (HTTP {response.status})"
             raise aiohttp.ClientError(msg)
         response.raise_for_status()
@@ -103,14 +204,25 @@ async def listen(session, user, ticket, on_events, on_connected=None):
         msg = "Invalid WebSocket ticket"
         raise aiohttp.ClientError(msg)
     ws_url = _ws_endpoint(user.silo_url)
-    async with asyncio.timeout(WS_HANDSHAKE_TIMEOUT):
-        ws = await session.ws_connect(
-            ws_url,
-            protocols=("silo.events.v2", f"silo.ticket.{ticket}"),
-            heartbeat=30,
-            timeout=aiohttp.ClientWSTimeout(ws_close=10),
-            max_msg_size=MAX_WS_MSG_SIZE,
-        )
+    try:
+        async with asyncio.timeout(WS_HANDSHAKE_TIMEOUT):
+            ws = await session.ws_connect(
+                ws_url,
+                protocols=("silo.events.v2", f"silo.ticket.{ticket}"),
+                heartbeat=30,
+                timeout=aiohttp.ClientWSTimeout(ws_close=10),
+                max_msg_size=MAX_WS_MSG_SIZE,
+            )
+    except aiohttp.WSServerHandshakeError as exc:
+        if exc.status in (HTTP_TOO_MANY_REQUESTS, HTTP_SERVICE_UNAVAILABLE):
+            _raise_rate_limit(
+                session,
+                exc.status,
+                exc.headers or {},
+                "WebSocket handshake",
+                cause=exc,
+            )
+        raise
     async with ws:
         await ws.send_json({"type": "subscribe", "channels": ["user_state"]})
         if on_connected is not None:

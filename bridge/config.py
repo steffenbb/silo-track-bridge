@@ -16,10 +16,12 @@ class Config:
     silotrack_url: str
     bridge_secret: str = field(repr=False)
     port: int = 8080
-    users_refresh_seconds: float = 60
-    fallback_sync_seconds: float = 60
+    users_refresh_seconds: float = 300
+    fallback_sync_seconds: float = 900
     realtime_retry_seconds: float = 6 * 60 * 60
     max_backoff_seconds: float = 5 * 60
+    min_sync_cooldown_seconds: float = 300
+    startup_stagger_seconds: float = 30
 
     @classmethod
     def from_env(cls):
@@ -37,8 +39,10 @@ class Config:
             silotrack_url=url,
             bridge_secret=secret,
             port=int(os.environ.get("PORT", "8080")),
-            users_refresh_seconds=_seconds("USERS_REFRESH_SECONDS", 60),
-            fallback_sync_seconds=_seconds("FALLBACK_SYNC_SECONDS", 60),
+            users_refresh_seconds=_seconds("USERS_REFRESH_SECONDS", 300),
+            fallback_sync_seconds=_seconds("FALLBACK_SYNC_SECONDS", 900),
             realtime_retry_seconds=_seconds("REALTIME_RETRY_SECONDS", 6 * 60 * 60),
             max_backoff_seconds=_seconds("MAX_BACKOFF_SECONDS", 5 * 60),
+            min_sync_cooldown_seconds=_seconds("MIN_SYNC_COOLDOWN_SECONDS", 300),
+            startup_stagger_seconds=_seconds("STARTUP_STAGGER_SECONDS", 30),
         )
