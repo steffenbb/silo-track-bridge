@@ -23,6 +23,11 @@ updates:
     target-branch: main
     schedule:
       interval: weekly
+    ignore:
+      # Python minor upgrades (3.12 -> 3.13+) change the runtime that CI tests
+      # against (setup-uv python-version), so they are done by hand together.
+      - dependency-name: python
+        update-types: [version-update:semver-minor, version-update:semver-major]
     groups:
       docker-minor-patch:
         update-types: [minor, patch]
