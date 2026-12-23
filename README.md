@@ -1,8 +1,15 @@
 # silo-track-bridge
 
-Relays watch activity from [Silo](https://github.com/Silo-Server/silo-server)
-to [SiloTrack](https://github.com/steffenbb/silotrack) (a fork of [Yamtrack](https://github.com/FuzzyGrim/Yamtrack)),
-so what people watch in Silo shows up in their tracker history.
+[![CI](https://github.com/steffenbb/silo-track-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/steffenbb/silo-track-bridge/actions/workflows/ci.yml)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
+
+A companion service for [SiloTrack](https://github.com/steffenbb/silotrack).
+It relays watch activity from [Silo](https://github.com/Silo-Server/silo-server)
+to SiloTrack, so what people watch in Silo shows up in their tracker history.
+
+SiloTrack is a fork of [FuzzyGrim/Yamtrack](https://github.com/FuzzyGrim/Yamtrack).
+The bridge is useful only together with SiloTrack, and it is not
+part of or endorsed by Yamtrack or Silo.
 
 ## How it works
 
@@ -62,3 +69,11 @@ uv venv --python 3.12 && uv pip install -r requirements.txt --group dev
 
 The tests run the bridge against a fake server that plays both Silo and
 SiloTrack.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow. Report security
+issues privately as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+AGPL-3.0, same as SiloTrack and Yamtrack. See [LICENSE](LICENSE) for the
+full text of the GNU Affero General Public License v3.0.
