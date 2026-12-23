@@ -55,7 +55,7 @@ include per-user `users` details (each user's mode: `realtime`, `polling`,
 ## Development
 
 ```sh
-uv venv --python 3.12 && uv pip install aiohttp==3.11.18 pytest==8.3.5 pytest-asyncio==0.26.0 ruff==0.11.8
+uv venv --python 3.12 && uv pip install -r requirements.txt --group dev
 .venv/bin/pytest
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 ```
