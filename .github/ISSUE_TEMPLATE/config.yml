@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions and ideas
+    url: https://github.com/steffenbb/silotrack/discussions
+    about: Ask questions and discuss ideas in SiloTrack Discussions.
+  - name: Report a security vulnerability
+    url: https://github.com/steffenbb/silo-track-bridge/security/advisories/new
+    about: Please report security issues privately, not as public issues.
