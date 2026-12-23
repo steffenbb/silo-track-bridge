@@ -3,13 +3,14 @@ name = "silo-track-bridge"
 version = "0.1.0"
 description = "Relays Silo realtime watch events to SiloTrack"
 requires-python = ">=3.12"
-dependencies = ["aiohttp==3.11.18"]
+dependencies = ["aiohttp==3.14.5"]
 
 [dependency-groups]
-dev = ["pytest==8.3.5", "pytest-asyncio==0.26.0", "ruff==0.11.8"]
+dev = ["pytest==9.2.0", "pytest-asyncio==1.5.0", "ruff==0.17.8"]
 
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
 
 [tool.ruff]
 line-length = 88
@@ -19,4 +20,4 @@ target-version = "py312"
 select = ["E", "F", "W", "I", "B", "UP", "S", "PL", "RUF", "ASYNC"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101", "E501", "PLR2004"]
+"tests/*" = ["S101", "E501", "PLR2004", "PLC0415"]
